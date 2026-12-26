@@ -1,5 +1,6 @@
 """Production entry point: gunicorn issue_service.wsgi:application"""
 
+import atexit
 import logging
 import os
 
@@ -22,8 +23,11 @@ def _secret(name: str) -> str:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 _dsn = os.environ["DATABASE_URL"]
 migrate(_dsn)
+_store = STORES[os.environ.get("ISSUE_STORE", "relational")](_dsn, int(os.environ.get("DB_POOL_SIZE", "10")))
+# Without this, pool threads stall worker shutdown during deploys.
+atexit.register(_store.close)
 application = Application(
-    STORES[os.environ.get("ISSUE_STORE", "relational")](_dsn, int(os.environ.get("DB_POOL_SIZE", "10"))),
+    _store,
     _secret("INTERNAL_TOKEN"),
     CursorCodec(_secret("CURSOR_SECRET")),
 )

@@ -1,0 +1,32 @@
+# Local stack. Production should use managed PostgreSQL, TLS and a secret manager.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    volumes: [dbdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 2s
+      retries: 30
+  service:
+    build: ./service
+    environment:
+      DATABASE_URL: postgresql://postgres:${DB_PASSWORD}@db:5432/postgres
+      ISSUE_STORE: ${ISSUE_STORE:-relational}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN}
+      CURSOR_SECRET: ${CURSOR_SECRET:?set CURSOR_SECRET}
+    depends_on:
+      db: {condition: service_healthy}
+    restart: on-failure
+  adapter:
+    build: ./adapter
+    environment:
+      SERVICE_URL: http://service:8000
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+    ports: ["127.0.0.1:${PORT:-8080}:8080"]
+    depends_on: [service]
+    restart: on-failure
+volumes:
+  dbdata:
