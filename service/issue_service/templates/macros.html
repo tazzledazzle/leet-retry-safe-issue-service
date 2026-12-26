@@ -1,0 +1,28 @@
+{% macro badge(status) %}<span class="badge {{ status }}">{{ status.replace("_", " ") }}</span>{% endmacro %}
+
+{% macro issue_table(project, items) %}
+<table>
+  <thead><tr><th>Title</th><th>Status</th><th>Created by</th></tr></thead>
+  <tbody>
+    {% for item in items %}
+    <tr>
+      <td><a href="/ui/projects/{{ project }}/issues/{{ item.id }}">{{ item.title }}</a>
+          {% if item.regressionOf %}<small>regression</small>{% endif %}</td>
+      <td>{{ badge(item.status) }}</td>
+      <td>{{ item.createdBy }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+
+{% macro issue_form(project, key, heading, button, origin="", title="") %}
+<form class="card" method="post" action="/ui/projects/{{ project }}/issues">
+  <h2>{{ heading }}</h2>
+  <input type="hidden" name="key" value="{{ key }}">
+  {% if origin %}<input type="hidden" name="regressionOf" value="{{ origin }}">{% endif %}
+  <label>Title <input name="title" required maxlength="200" value="{{ title }}"></label>
+  <label>Description <textarea name="description" rows="4" maxlength="10000"></textarea></label>
+  <button>{{ button }}</button>
+</form>
+{% endmacro %}

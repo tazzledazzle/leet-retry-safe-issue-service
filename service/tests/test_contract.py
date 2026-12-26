@@ -2,16 +2,22 @@
 
 import io
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlencode
 
 import pytest
 
 from issue_service import domain
+from issue_service import migrate as migrate_module
 from issue_service.app import Application
 from issue_service.cursor import CursorCodec
 from issue_service.errors import (
-    Forbidden, Invalid, InvalidTransition, KeyReused, NotFound, VersionConflict,
+    Forbidden, Invalid, InvalidTransition, KeyReused, NotDone, NotFound, VersionConflict,
 )
+
+
+DSN = os.environ.get("TEST_DATABASE_URL")
 
 
 def create(store, project, key="k1", title="Bug", user="alice"):
@@ -128,3 +134,79 @@ def test_internal_api_rejects_callers_without_the_token(store, project):
     body = app(environ, lambda status, headers: statuses.append(status))
     assert statuses == ["404 Not Found"]
     assert json.loads(body[0])["error"]["code"] == "not_found"
+
+
+def finish(store, project, issue):
+    store.transition(project, "alice", issue["id"], "in_progress", 1)
+    return store.transition(project, "alice", issue["id"], "done", 2)
+
+
+def regress(store, project, origin, key="r1"):
+    fp = domain.fingerprint("Again", "", origin)
+    return store.create_issue(project, "alice", key, fp, "Again", "", origin)
+
+
+@pytest.mark.parametrize("target", ["open", "in_progress", "closed"])
+def test_done_is_final(store, project, target):
+    issue, _ = create(store, project)
+    finish(store, project, issue)
+    with pytest.raises(InvalidTransition):
+        store.transition(project, "alice", issue["id"], target, 3)
+
+
+def test_regression_links_to_done_work(store, project):
+    issue, _ = create(store, project)
+    with pytest.raises(NotDone):
+        regress(store, project, issue["id"])
+    finish(store, project, issue)
+    linked, replayed = regress(store, project, issue["id"])  # the failed try did not burn the key
+    assert not replayed and linked["regressionOf"] == issue["id"] and linked["status"] == "open"
+    assert regress(store, project, issue["id"]) == (linked, True)
+    assert store.list_issues(project, "alice", 0, 10, issue["id"])[0] == [linked]
+    with pytest.raises(Invalid):
+        regress(store, project, "00000000-0000-0000-0000-000000000000", key="r2")
+
+
+def ui_call(store, path, user="alice", form=None, query=""):
+    app = Application(store, "t" * 32, CursorCodec("s" * 32))
+    body = urlencode(form or {}).encode()
+    seen = {}
+    environ = {"REQUEST_METHOD": "POST" if form else "GET", "PATH_INFO": "/internal/ui" + path,
+               "QUERY_STRING": query, "HTTP_X_INTERNAL_TOKEN": "t" * 32, "HTTP_X_USER_ID": user,
+               "CONTENT_LENGTH": str(len(body)), "wsgi.input": io.BytesIO(body)}
+    page = b"".join(app(environ, lambda status, headers: seen.update(status=int(status[:3]), headers=dict(headers))))
+    return seen["status"], seen["headers"], page.decode()
+
+
+def test_ui_escapes_input_and_survives_double_submit(store, project):
+    path = f"/projects/{project}/issues"
+    form = {"key": "form-1", "title": "<script>alert(1)</script>", "description": "a\r\nb"}
+    first = ui_call(store, path, form=form)
+    again = ui_call(store, path, form=form)
+    assert first[0] == again[0] == 303 and first[1]["Location"] == again[1]["Location"]
+    status, _, page = ui_call(store, path)
+    assert status == 200 and "<script>" not in page and "&lt;script&gt;" in page
+    detail = first[1]["Location"].removeprefix("/ui")
+    assert ui_call(store, detail)[0] == 200
+    assert ui_call(store, detail + "/status", form={"status": "closed", "version": "9"})[0] == 412
+    assert ui_call(store, detail, user="mallory")[0] == 404
+    assert "New issue" not in ui_call(store, path, user="vic")[2]
+
+
+def test_every_ui_page_renders(store, project):
+    issue, _ = create(store, project)
+    finish(store, project, issue)
+    regress(store, project, issue["id"])
+    for path in ("/login", "/", "/status", "/static/style.css", f"/projects/{project}/issues",
+                 f"/projects/{project}/issues/{issue['id']}"):
+        assert ui_call(store, path)[0] == 200, path
+    page = ui_call(store, f"/projects/{project}/issues/{issue['id']}")[2]
+    assert "Report a regression" in page and "Move to" not in page
+
+
+def test_migrations_are_repeatable_and_tamper_evident(store, monkeypatch):
+    assert migrate_module.migrate(DSN) == []
+    changed = [(v, n, sql, "different") for v, n, sql, _ in migrate_module.available()]
+    monkeypatch.setattr(migrate_module, "available", lambda: changed)
+    with pytest.raises(RuntimeError, match="edited"):
+        migrate_module.require_current(DSN)

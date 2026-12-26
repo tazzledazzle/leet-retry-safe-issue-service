@@ -11,7 +11,7 @@ from .errors import Invalid, InvalidTransition, VersionConflict
 TRANSITIONS: dict[str, frozenset[str]] = {
     "open": frozenset({"in_progress", "closed"}),
     "in_progress": frozenset({"open", "done", "closed"}),
-    "done": frozenset({"open", "closed"}),
+    "done": frozenset(),  # final: a regression is a new issue linked to this one
     "closed": frozenset({"open"}),
 }
 
@@ -38,8 +38,10 @@ def project_id(value: str) -> str:
     return value
 
 
-def issue_id(value: str) -> str:
+def issue_id(value: object) -> str:
     try:
+        if not isinstance(value, str):
+            raise ValueError
         return str(uuid.UUID(value))
     except ValueError:
         raise Invalid("malformed issue id") from None
@@ -70,12 +72,16 @@ def _object(body: object, allowed: set[str]) -> dict:
     return body
 
 
-def new_issue(body: object) -> tuple[str, str]:
-    body = _object(body, {"title", "description"})
+def new_issue(body: object) -> tuple[str, str, str | None]:
+    body = _object(body, {"title", "description", "regressionOf"})
     title = _text(body.get("title"), "title", MAX_TITLE).strip()
     if not title:
         raise Invalid("title is required")
-    return title, _text(body.get("description", ""), "description", MAX_DESCRIPTION)
+    description = _text(body.get("description", ""), "description", MAX_DESCRIPTION)
+    origin = body.get("regressionOf")
+    if origin is not None:
+        origin = issue_id(origin)
+    return title, description, origin
 
 
 def status_change(body: object) -> str:
@@ -99,7 +105,7 @@ def page_size(value: str | None) -> int:
     return int(value)
 
 
-def fingerprint(title: str, description: str) -> str:
+def fingerprint(title: str, description: str, regression_of: str | None = None) -> str:
     """Identifies a create payload, so a reused key with new content is caught."""
-    canonical = json.dumps([title, description])
+    canonical = json.dumps([title, description] + ([regression_of] if regression_of else []))
     return hashlib.sha256(canonical.encode()).hexdigest()

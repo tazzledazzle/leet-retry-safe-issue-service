@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Status · IssueHub{% endblock %}
+{% block main %}
+<h1>Status</h1>
+{% for heading, rows in [("Adapter (this instance)", adapter), ("Service", service)] %}
+<h2>{{ heading }}</h2>
+<table>
+  {% for name, value in rows.items() %}<tr><th>{{ name }}</th><td>{{ value }}</td></tr>{% endfor %}
+</table>
+{% endfor %}
+{% endblock %}

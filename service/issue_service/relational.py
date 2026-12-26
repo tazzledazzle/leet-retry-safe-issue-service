@@ -10,14 +10,18 @@ from .errors import NotFound, VersionConflict
 class RelationalStore(PostgresStore):
     table = "issues"
 
-    def create_issue(self, project, user, key, fingerprint, title, description):
+    def create_issue(self, project, user, key, fingerprint, title, description, regression_of=None):
         with self.transaction() as conn:
             self.authorize(conn, project, user, write=True)
             if saved := self.claim_key(conn, project, user, key, fingerprint):
                 return saved, True
+            if regression_of:
+                self.check_regression(conn, project, regression_of)
             row = conn.execute(
-                "INSERT INTO issues VALUES (%s, %s, %s, %s, %s, 'open', 1, %s, now(), now()) RETURNING *",
-                (uuid.uuid4(), project, self.next_seq(conn, project), title, description, user),
+                "INSERT INTO issues (id, project_id, seq, title, description, status, version,"
+                " created_by, created_at, updated_at, regression_of)"
+                " VALUES (%s, %s, %s, %s, %s, 'open', 1, %s, now(), now(), %s) RETURNING *",
+                (uuid.uuid4(), project, self.next_seq(conn, project), title, description, user, regression_of),
             ).fetchone()
             issue = public(row)
             self.save_response(conn, project, user, key, issue)

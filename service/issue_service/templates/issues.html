@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% from "macros.html" import issue_table, issue_form %}
+{% block title %}{{ project }} · IssueHub{% endblock %}
+{% block main %}
+<h1>{{ project }}</h1>
+{% if items %}{{ issue_table(project, items) }}{% else %}<p>No issues here.</p>{% endif %}
+{% if next_query %}<p><a href="?{{ next_query }}">Next page →</a></p>{% endif %}
+{% if can_write %}{{ issue_form(project, key, "New issue", "Create issue") }}{% endif %}
+{% endblock %}

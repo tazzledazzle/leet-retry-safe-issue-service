@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "macros.html" import badge, issue_table, issue_form %}
+{% block title %}{{ issue.title }} · IssueHub{% endblock %}
+{% block main %}
+<p><a href="/ui/projects/{{ project }}/issues">← {{ project }}</a></p>
+<h1>{{ issue.title }}</h1>
+<p>{{ badge(issue.status) }} <small>version {{ issue.version }} · opened by {{ issue.createdBy }}</small></p>
+{% if issue.regressionOf %}
+<p>Regression of <a href="/ui/projects/{{ project }}/issues/{{ issue.regressionOf }}">earlier completed work</a>.</p>
+{% endif %}
+<p class="description">{{ issue.description }}</p>
+
+{% if can_write and moves %}
+<form method="post" action="/ui/projects/{{ project }}/issues/{{ issue.id }}/status">
+  <input type="hidden" name="version" value="{{ issue.version }}">
+  {% for move in moves %}<button name="status" value="{{ move }}">Move to {{ move.replace("_", " ") }}</button>
+  {% endfor %}
+</form>
+{% endif %}
+
+{% if regressions %}
+<h2>Regressions</h2>
+{{ issue_table(project, regressions) }}
+{% if more_regressions %}<p><small>Only the first {{ regressions|length }} are shown.</small></p>{% endif %}
+{% endif %}
+
+{% if issue.status == "done" and can_write %}
+{{ issue_form(project, key, "Report a regression", "Open linked issue", issue.id, ("Regression: " ~ issue.title)[:200]) }}
+{% endif %}
+{% endblock %}

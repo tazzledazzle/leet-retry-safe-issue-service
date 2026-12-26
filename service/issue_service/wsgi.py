@@ -6,8 +6,8 @@ import os
 
 from .app import Application
 from .cursor import CursorCodec
-from .db import migrate
 from .eventlog import EventLogStore
+from .migrate import require_current
 from .relational import RelationalStore
 
 STORES = {"relational": RelationalStore, "eventlog": EventLogStore}
@@ -22,7 +22,7 @@ def _secret(name: str) -> str:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 _dsn = os.environ["DATABASE_URL"]
-migrate(_dsn)
+require_current(_dsn)
 _store = STORES[os.environ.get("ISSUE_STORE", "relational")](_dsn, int(os.environ.get("DB_POOL_SIZE", "10")))
 # Without this, pool threads stall worker shutdown during deploys.
 atexit.register(_store.close)

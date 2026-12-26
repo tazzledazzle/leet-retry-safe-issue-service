@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block main %}
+<h1>Projects</h1>
+<ul class="list">
+  {% for project in projects %}
+  <li><a href="/ui/projects/{{ project.id }}/issues">{{ project.id }}</a> <small>{{ project.role }}</small></li>
+  {% else %}
+  <li>You are not a member of any project.</li>
+  {% endfor %}
+</ul>
+{% endblock %}

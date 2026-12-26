@@ -4,8 +4,8 @@ import uuid
 import psycopg
 import pytest
 
-from issue_service.db import migrate
 from issue_service.eventlog import EventLogStore
+from issue_service.migrate import migrate
 from issue_service.relational import RelationalStore
 
 DSN = os.environ.get("TEST_DATABASE_URL")

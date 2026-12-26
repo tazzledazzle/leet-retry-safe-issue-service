@@ -26,6 +26,10 @@ class InvalidTransition(ServiceError):
     status, code = 409, "invalid_transition"
 
 
+class NotDone(ServiceError):
+    status, code = 409, "not_done"
+
+
 class VersionConflict(ServiceError):
     status, code = 412, "version_conflict"
 

@@ -1,24 +1,14 @@
 """PostgreSQL plumbing and the steps both storage approaches share."""
 
 from contextlib import contextmanager
-from pathlib import Path
-
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 
-from .errors import Forbidden, KeyReused, NotFound, Unavailable
+from .errors import Forbidden, Invalid, KeyReused, NotDone, NotFound, Unavailable
 
 KEY_TTL = "24 hours"
-
-
-def migrate(dsn: str) -> None:
-    sql = (Path(__file__).parent / "schema.sql").read_text()
-    with psycopg.connect(dsn) as conn:
-        # Serialises instances that start at the same moment.
-        conn.execute("SELECT pg_advisory_xact_lock(727274)")
-        conn.execute(sql)
 
 
 def public(row: dict) -> dict:
@@ -30,6 +20,7 @@ def public(row: dict) -> dict:
         "description": row["description"],
         "status": row["status"],
         "version": row["version"],
+        "regressionOf": str(row["regression_of"]) if row["regression_of"] else None,
         "createdBy": row["created_by"],
         "createdAt": row["created_at"].isoformat(),
         "updatedAt": row["updated_at"].isoformat(),
@@ -131,6 +122,25 @@ class PostgresStore:
                 "DELETE FROM idempotency_keys WHERE created_at < now() - %s::interval", (KEY_TTL,)
             ).rowcount
 
+    def check_regression(self, conn, project: str, origin: str) -> None:
+        row = conn.execute(
+            f"SELECT status FROM {self.table} WHERE id = %s AND project_id = %s", (origin, project)
+        ).fetchone()
+        if row is None:
+            raise Invalid("regressionOf does not match an issue in this project")
+        if row["status"] != "done":  # safe without a lock: done is final
+            raise NotDone("only done issues can have regressions")
+
+    def list_projects(self, user: str) -> list[dict]:
+        with self.transaction() as conn:
+            return conn.execute(
+                "SELECT project_id AS id, role FROM memberships WHERE user_id = %s ORDER BY project_id LIMIT 200",
+                (user,),
+            ).fetchall()
+
+    def role(self, project: str, user: str) -> str | None:
+        return next((p["role"] for p in self.list_projects(user) if p["id"] == project), None)
+
     def get_issue(self, project: str, user: str, issue: str) -> dict:
         with self.transaction() as conn:
             self.authorize(conn, project, user)
@@ -141,12 +151,17 @@ class PostgresStore:
             raise NotFound("issue not found")
         return public(row)
 
-    def list_issues(self, project: str, user: str, after: int, limit: int) -> tuple[list[dict], int | None]:
+    def list_issues(
+        self, project: str, user: str, after: int, limit: int, regression_of: str | None = None
+    ) -> tuple[list[dict], int | None]:
         with self.transaction() as conn:
             self.authorize(conn, project, user)
+            where, params = "project_id = %s AND seq > %s", [project, after]
+            if regression_of:
+                where, params = where + " AND regression_of = %s", [*params, regression_of]
             rows = conn.execute(
-                f"SELECT * FROM {self.table} WHERE project_id = %s AND seq > %s ORDER BY seq LIMIT %s",
-                (project, after, limit + 1),  # one extra row tells us if there is more
+                f"SELECT * FROM {self.table} WHERE {where} ORDER BY seq LIMIT %s",
+                (*params, limit + 1),  # one extra row tells us if there is more
             ).fetchall()
         page = rows[:limit]
         return [public(r) for r in page], page[-1]["seq"] if len(rows) > limit else None
