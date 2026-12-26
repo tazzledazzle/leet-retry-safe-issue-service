@@ -50,7 +50,8 @@ func TestHandler(t *testing.T) {
 	}))
 	defer upstream.Close()
 	target, _ := url.Parse(upstream.URL)
-	handler := NewHandler(Config{Upstream: target, InternalToken: "internal", JWTSecret: testSecret, MaxInFlight: 4, Timeout: time.Second})
+	handler := NewAdapter(Config{Upstream: target, InternalToken: "internal", JWTSecret: testSecret, MaxInFlight: 4, Timeout: time.Second,
+		RatePerSecond: 100, Burst: 100}).Public
 	bearer := "Bearer " + sign("HS256", "alice", time.Now().Add(time.Minute))
 
 	do := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -99,5 +100,57 @@ func TestHandler(t *testing.T) {
 	if seen.URL.Path != "/internal/projects/demo/issues/abc/status" || seen.Header.Get("X-User-ID") != "alice" ||
 		seen.Header.Get("X-Expected-Version") != "1" || seen.Header.Get("X-Internal-Token") != "internal" {
 		t.Fatalf("wrong upstream request: %s %v", seen.URL, seen.Header)
+	}
+}
+
+func TestRateLimitAndBrowserSession(t *testing.T) {
+	forwarded := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forwarded++ }))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	a := NewAdapter(Config{Upstream: target, InternalToken: "internal", JWTSecret: testSecret,
+		MaxInFlight: 4, Timeout: time.Second, RatePerSecond: 0.001, Burst: 2})
+	token := sign("HS256", "alice", time.Now().Add(time.Minute))
+
+	do := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		a.Public.ServeHTTP(rec, req)
+		return rec
+	}
+	form := "application/x-www-form-urlencoded"
+
+	if rec := do("GET", "/ui/", "", nil); rec.Code != 303 || rec.Header().Get("Location") != "/ui/login" {
+		t.Fatalf("anonymous page: %d", rec.Code)
+	}
+	login := do("POST", "/ui/login", url.Values{"token": {token}}.Encode(), map[string]string{"Content-Type": form})
+	cookie := login.Result().Cookies()
+	if login.Code != 303 || len(cookie) != 1 || !cookie[0].HttpOnly || cookie[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("login: %d %v", login.Code, cookie)
+	}
+	session := sessionCookie + "=" + token
+	cross := do("POST", "/ui/projects/demo/issues", "title=x",
+		map[string]string{"Content-Type": form, "Cookie": session, "Sec-Fetch-Site": "cross-site"})
+	if cross.Code != 403 || forwarded != 0 {
+		t.Fatalf("cross-site write: %d forwarded=%d", cross.Code, forwarded)
+	}
+	// The API must ignore cookies entirely.
+	if rec := do("GET", "/v1/projects/demo/issues", "", map[string]string{"Cookie": session}); rec.Code != 401 {
+		t.Fatalf("cookie on API: %d", rec.Code)
+	}
+	codes := []int{}
+	for range 3 {
+		codes = append(codes, do("GET", "/v1/projects/demo/issues", "", map[string]string{"Authorization": "Bearer " + token}).Code)
+	}
+	if codes[0] != 200 || codes[1] != 200 || codes[2] != 429 || forwarded != 2 {
+		t.Fatalf("rate limit: %v forwarded=%d", codes, forwarded)
+	}
+	metrics := httptest.NewRecorder()
+	a.Metrics.ServeHTTP(metrics, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(metrics.Body.String(), "adapter_rate_limited_total 1") {
+		t.Fatal("rate limit not counted")
 	}
 }

@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,30 +26,48 @@ const (
 
 type Config struct {
 	Upstream      *url.URL
+	UpstreamTLS   *tls.Config // nil uses the system roots
 	InternalToken string
 	JWTSecret     []byte
 	MaxInFlight   int
 	Timeout       time.Duration
+	RatePerSecond float64 // per user
+	Burst         int
+	SecureCookies bool // set when TLS ends at a proxy in front of the adapter
 }
 
 type adapter struct {
-	cfg    Config
-	client *http.Client
-	slots  chan struct{}
+	cfg         Config
+	client      *http.Client
+	slots       chan struct{}
+	userLimiter *limiter
+	ipLimiter   *limiter // login and failed authentication
+	metrics     *metrics
+	started     time.Time
 }
 
-func NewHandler(cfg Config) http.Handler {
+type Adapter struct {
+	Public  http.Handler
+	Metrics http.Handler // serve on a private port
+}
+
+func NewAdapter(cfg Config) Adapter {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.MaxIdleConnsPerHost = cfg.MaxInFlight
+	transport.TLSClientConfig = cfg.UpstreamTLS
 	a := &adapter{
 		cfg: cfg,
 		client: &http.Client{
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		slots: make(chan struct{}, cfg.MaxInFlight),
+		slots:       make(chan struct{}, cfg.MaxInFlight),
+		userLimiter: newLimiter(cfg.RatePerSecond, cfg.Burst),
+		ipLimiter:   newLimiter(cfg.RatePerSecond, cfg.Burst),
+		started:     time.Now(),
 	}
+	a.metrics = newMetrics(func() float64 { return float64(len(a.slots)) })
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -55,49 +76,100 @@ func NewHandler(cfg Config) http.Handler {
 	mux.Handle("GET /v1/projects/{project}/issues", a.api(a.list))
 	mux.Handle("GET /v1/projects/{project}/issues/{issue}", a.api(a.get))
 	mux.Handle("PATCH /v1/projects/{project}/issues/{issue}/status", a.api(a.transition))
-	return mux
+	ui := a.observe(http.HandlerFunc(a.ui))
+	mux.Handle("GET /ui/", ui)
+	mux.Handle("POST /ui/", ui)
+
+	// Rejects cross-site browser writes, which would otherwise carry the cookie.
+	protected := http.NewCrossOriginProtection().Handler(mux)
+	public := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		protected.ServeHTTP(w, r)
+	})
+	return Adapter{Public: public, Metrics: a.metrics.handler()}
 }
 
 type endpoint func(w http.ResponseWriter, r *http.Request, user string)
 
-// api applies what every public route needs: request ID, load shedding,
-// authentication, a deadline and an access log.
-func (a *adapter) api(next endpoint) http.Handler {
+// observe applies what every route needs: request ID, load shedding, a
+// deadline, metrics and an access log.
+func (a *adapter) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := newRequestID()
 		rec := &recorder{ResponseWriter: w, status: http.StatusOK}
 		rec.Header().Set("X-Request-ID", id)
 		rec.Header().Set("Cache-Control", "no-store")
-		user := ""
 		defer func() {
+			elapsed := time.Since(start)
+			a.metrics.requests.WithLabelValues(r.Pattern, strconv.Itoa(rec.status)).Inc()
+			a.metrics.duration.WithLabelValues(r.Pattern).Observe(elapsed.Seconds())
 			slog.Info("request", "id", id, "method", r.Method, "route", r.Pattern,
-				"status", rec.status, "user", user, "ms", time.Since(start).Milliseconds())
+				"status", rec.status, "user", rec.user, "ms", elapsed.Milliseconds())
 		}()
 
 		select {
 		case a.slots <- struct{}{}:
 			defer func() { <-a.slots }()
 		default:
+			a.metrics.shed.Inc()
 			rec.Header().Set("Retry-After", "1")
 			writeError(rec, http.StatusServiceUnavailable, "overloaded", "server is busy")
 			return
 		}
 
-		token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		subject, err := verifyToken(token, a.cfg.JWTSecret, time.Now())
-		if !found || err != nil {
-			rec.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(rec, http.StatusUnauthorized, "unauthorized", errUnauthorized.Error())
-			return
-		}
-		user = subject
-
 		ctx, cancel := context.WithTimeout(r.Context(), a.cfg.Timeout)
 		defer cancel()
 		ctx = context.WithValue(ctx, requestIDKey{}, id)
-		next(rec, r.WithContext(ctx), user)
+		next.ServeHTTP(rec, r.WithContext(ctx))
 	})
+}
+
+// api authenticates bearer tokens. It never reads cookies.
+func (a *adapter) api(next endpoint) http.Handler {
+	return a.observe(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		user, err := verifyToken(token, a.cfg.JWTSecret, time.Now())
+		if !found || err != nil {
+			if !a.allow(w, a.ipLimiter, clientIP(r)) {
+				return
+			}
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, http.StatusUnauthorized, "unauthorized", errUnauthorized.Error())
+			return
+		}
+		noteUser(w, user)
+		if a.allow(w, a.userLimiter, user) {
+			next(w, r, user)
+		}
+	}))
+}
+
+func (a *adapter) allow(w http.ResponseWriter, l *limiter, key string) bool {
+	if l.allow(key, time.Now()) {
+		return true
+	}
+	a.metrics.limited.Inc()
+	w.Header().Set("Retry-After", "1")
+	writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+	return false
+}
+
+// clientIP uses the socket address; forwarded headers can be forged.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func noteUser(w http.ResponseWriter, user string) {
+	if rec, ok := w.(*recorder); ok {
+		rec.user = user
+	}
 }
 
 func (a *adapter) create(w http.ResponseWriter, r *http.Request, user string) {
@@ -108,16 +180,16 @@ func (a *adapter) create(w http.ResponseWriter, r *http.Request, user string) {
 	}
 	body, ok := readJSON(w, r)
 	if ok {
-		a.forward(w, r, user, body, http.Header{"Idempotency-Key": {keys[0]}})
+		a.forward(w, r, apiUpstream(r), user, body, http.Header{"Idempotency-Key": {keys[0]}})
 	}
 }
 
 func (a *adapter) list(w http.ResponseWriter, r *http.Request, user string) {
-	a.forward(w, r, user, nil, nil)
+	a.forward(w, r, apiUpstream(r), user, nil, nil)
 }
 
 func (a *adapter) get(w http.ResponseWriter, r *http.Request, user string) {
-	a.forward(w, r, user, nil, nil)
+	a.forward(w, r, apiUpstream(r), user, nil, nil)
 }
 
 func (a *adapter) transition(w http.ResponseWriter, r *http.Request, user string) {
@@ -133,7 +205,7 @@ func (a *adapter) transition(w http.ResponseWriter, r *http.Request, user string
 	}
 	body, ok := readJSON(w, r)
 	if ok {
-		a.forward(w, r, user, body, http.Header{"X-Expected-Version": {version}})
+		a.forward(w, r, apiUpstream(r), user, body, http.Header{"X-Expected-Version": {version}})
 	}
 }
 
@@ -150,10 +222,7 @@ func (a *adapter) ready(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(res.StatusCode)
 }
 
-// forward builds a brand-new upstream request, so client headers can never
-// impersonate the identity headers. It does not retry: clients do, safely,
-// with their idempotency key.
-func (a *adapter) forward(w http.ResponseWriter, r *http.Request, user string, body []byte, extra http.Header) {
+func apiUpstream(r *http.Request) []string {
 	segments := []string{"internal", "projects", url.PathEscape(r.PathValue("project")), "issues"}
 	if issue := r.PathValue("issue"); issue != "" {
 		segments = append(segments, url.PathEscape(issue))
@@ -161,6 +230,13 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request, user string, b
 			segments = append(segments, "status")
 		}
 	}
+	return segments
+}
+
+// forward builds a brand-new upstream request, so client headers can never
+// impersonate the identity headers. It does not retry: clients do, safely,
+// with their idempotency key.
+func (a *adapter) forward(w http.ResponseWriter, r *http.Request, segments []string, user string, body []byte, extra http.Header) {
 	// PathValue is decoded; reject anything that would change the route shape.
 	for _, v := range []string{r.PathValue("project"), r.PathValue("issue")} {
 		if v == "." || v == ".." || strings.ContainsAny(v, `/\%?#`) {
@@ -176,10 +252,10 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request, user string, b
 		writeError(w, http.StatusBadRequest, "invalid_request", "malformed request")
 		return
 	}
+	req.Header.Set("Content-Type", "application/json")
 	for name, values := range extra {
 		req.Header[name] = values
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Internal-Token", a.cfg.InternalToken)
 	req.Header.Set("X-User-ID", user)
 	id, _ := r.Context().Value(requestIDKey{}).(string)
@@ -196,7 +272,7 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request, user string, b
 		upstreamError(w, id, errors.Join(err, errors.New("unreadable or oversized upstream response")))
 		return
 	}
-	for _, name := range []string{"Content-Type", "ETag", "Idempotent-Replayed", "Retry-After"} {
+	for _, name := range []string{"Content-Type", "ETag", "Idempotent-Replayed", "Retry-After", "Location"} {
 		if v := res.Header.Get(name); v != "" {
 			w.Header().Set(name, v)
 		}
@@ -216,9 +292,9 @@ func upstreamError(w http.ResponseWriter, id string, err error) {
 	writeError(w, http.StatusBadGateway, "bad_gateway", "the service is unavailable")
 }
 
-func readJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
-		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+func readBody(w http.ResponseWriter, r *http.Request, want string) ([]byte, bool) {
+	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != want {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be "+want)
 		return nil, false
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
@@ -226,12 +302,21 @@ func readJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	switch {
 	case errors.As(err, &tooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "body is too large")
-	case err != nil || !json.Valid(body):
-		writeError(w, http.StatusBadRequest, "invalid_request", "body is not valid JSON")
+	case err != nil:
+		writeError(w, http.StatusBadRequest, "invalid_request", "unreadable body")
 	default:
 		return body, true
 	}
 	return nil, false
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, ok := readBody(w, r, "application/json")
+	if ok && !json.Valid(body) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "body is not valid JSON")
+		return nil, false
+	}
+	return body, ok
 }
 
 // parseETag accepts exactly one strong tag holding a number: "3".
@@ -263,6 +348,7 @@ func newRequestID() string {
 type recorder struct {
 	http.ResponseWriter
 	status int
+	user   string
 }
 
 func (r *recorder) WriteHeader(status int) {
