@@ -1,84 +1,24 @@
-"""Starts the real adapter and two service instances per approach, then drives them."""
+"""Two instances of each tier over TLS, sharing one database, for both approaches."""
 
-import json
 import os
-import socket
-import subprocess
+import re
 import sys
-import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import psycopg
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / "service")]
 
-from mint_token import mint
-
-ROOT = Path(__file__).resolve().parent.parent
-TMP = Path(sys.argv[1])
-SECRET = "e2e-" + "x" * 32
+from mint_token import mint  # noqa: E402
+from stack import SECRET, seed, stack  # noqa: E402
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def call(base, method, path, body=None, headers=None):
-    request = urllib.request.Request(base + path, method=method, headers=headers or {})
-    if body is not None:
-        request.data = json.dumps(body).encode()
-        request.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw else None, response.headers
-    except urllib.error.HTTPError as error:
-        raw = error.read()
-        return error.code, json.loads(raw) if raw else None, error.headers
-
-
-def wait_ready(base):
-    for _ in range(100):
-        try:
-            if call(base, "GET", "/readyz")[0] == 200:
-                return
-        except OSError:
-            pass
-        time.sleep(0.1)
-    raise RuntimeError(f"{base} never became ready")
-
-
-def run(approach: str, binary: Path):
-    env = {**os.environ, "DATABASE_URL": os.environ["TEST_DATABASE_URL"], "ISSUE_STORE": approach,
-           "INTERNAL_TOKEN": SECRET, "CURSOR_SECRET": SECRET, "JWT_SECRET": SECRET}
-    ports = [free_port(), free_port()]
-    processes = []
-    try:
-        for port in ports:
-            processes.append(subprocess.Popen(
-                [sys.executable, "-m", "gunicorn", "--bind", f"127.0.0.1:{port}", "--workers", "2",
-                 "--threads", "8", "--log-level", "warning", "issue_service.wsgi:application"],
-                cwd=ROOT / "service", env=env))
-        for port in ports:
-            wait_ready(f"http://127.0.0.1:{port}")
-
-        adapters = []
-        for port in ports:  # one adapter per service instance, sharing one database
-            listen = free_port()
-            processes.append(subprocess.Popen(
-                [str(binary)], stderr=subprocess.DEVNULL,
-                env={**env, "LISTEN_ADDR": f"127.0.0.1:{listen}", "SERVICE_URL": f"http://127.0.0.1:{port}"}))
-            adapters.append(f"http://127.0.0.1:{listen}")
-            wait_ready(adapters[-1])
-
+def run(approach: str) -> None:
+    tmp = Path(os.environ["TEST_TMP"])
+    with stack(approach, tmp, RATE_LIMIT_RPS="1000", RATE_LIMIT_BURST="1000") as (adapters, metrics, call):
         project = f"e2e-{approach}"
-        with psycopg.connect(env["DATABASE_URL"]) as conn:
-            conn.execute("INSERT INTO projects (id) VALUES (%s)", (project,))
-            conn.execute("INSERT INTO memberships VALUES (%s, 'alice', 'member')", (project,))
-        auth = {"Authorization": f"Bearer {mint('alice', SECRET)}"}
+        seed(os.environ["TEST_DATABASE_URL"], project, ["alice"])
+        token = mint("alice", SECRET)
+        auth = {"Authorization": f"Bearer {token}"}
         issues = f"/v1/projects/{project}/issues"
 
         with ThreadPoolExecutor(30) as pool:
@@ -88,16 +28,19 @@ def run(approach: str, binary: Path):
         assert len({r[1]["id"] for r in results}) == 1
         assert sum(r[2].get("Idempotent-Replayed") is None for r in results) == 1
         issue = results[0][1]
+        status_url = f"{issues}/{issue['id']}/status"
 
         with ThreadPoolExecutor(20) as pool:
-            codes = list(pool.map(lambda n: call(adapters[n % 2], "PATCH", f"{issues}/{issue['id']}/status",
-                                                 {"status": "in_progress"}, {**auth, "If-Match": '"1"'})[0],
-                                  range(20)))
+            codes = list(pool.map(lambda n: call(adapters[n % 2], "PATCH", status_url, {"status": "in_progress"},
+                                                 {**auth, "If-Match": '"1"'})[0], range(20)))
         assert sorted(codes) == [200] + [412] * 19, codes
+        assert call(adapters[0], "PATCH", status_url, {"status": "done"}, {**auth, "If-Match": '"2"'})[0] == 200
+        assert call(adapters[0], "PATCH", status_url, {"status": "open"}, {**auth, "If-Match": '"3"'})[0] == 409
+        status, linked, _ = call(adapters[1], "POST", issues, {"title": "Back", "regressionOf": issue["id"]},
+                                 {**auth, "Idempotency-Key": "reg"})
+        assert (status, linked["regressionOf"]) == (201, issue["id"])
 
-        status, body, headers = call(adapters[1], "GET", f"{issues}/{issue['id']}", headers=auth)
-        assert (status, body["status"], headers["ETag"]) == (200, "in_progress", '"2"')
-        for n in range(4):
+        for n in range(3):
             call(adapters[0], "POST", issues, {"title": f"t{n}"}, {**auth, "Idempotency-Key": f"k{n}"})
         seen, cursor = [], ""
         while cursor is not None:
@@ -107,15 +50,37 @@ def run(approach: str, binary: Path):
             seen += [i["id"] for i in page["items"]]
             cursor = page["nextCursor"]
         assert len(seen) == len(set(seen)) == 5
-        print(f"e2e {approach}: ok")
-    finally:
-        for process in processes:
-            process.terminate()
-        for process in processes:
-            process.wait(timeout=20)
+
+        # Browser flow: log in, use the cookie, submit a form, sign out.
+        ui = adapters[0]
+        assert call(ui, "GET", "/ui/")[0] == 303
+        assert "Access token" in call(ui, "GET", "/ui/login")[1]
+        assert "--accent" in call(ui, "GET", "/ui/static/style.css")[1]
+        status, _, headers = call(ui, "POST", "/ui/login", form={"token": token})
+        assert status == 303 and "Secure" in headers["Set-Cookie"] and headers["Strict-Transport-Security"]
+        cookie = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+        status, page, headers = call(ui, "GET", "/ui/", headers=cookie)
+        assert status == 200 and project in page and "default-src 'none'" in headers["Content-Security-Policy"]
+        page = call(ui, "GET", f"/ui/projects/{project}/issues", headers=cookie)[1]
+        key = re.search(r'name="key" value="([0-9a-f]+)"', page)[1]
+        status, _, headers = call(ui, "POST", f"/ui/projects/{project}/issues", headers=cookie,
+                                  form={"key": key, "title": "From the browser", "description": ""})
+        assert status == 303, status
+        assert "From the browser" in call(ui, "GET", headers["Location"], headers=cookie)[1]
+        status, page, _ = call(ui, "GET", "/ui/status", headers=cookie)
+        assert status == 200 and "Adapter" in page and "reachable" in page
+        status, _, headers = call(ui, "POST", "/ui/logout", headers=cookie, form={})
+        assert status == 303 and "Max-Age=0" in headers["Set-Cookie"]
+
+        assert "adapter_requests_total" in call(metrics[0], "GET", "/metrics")[1]
+        assert "issue_idempotent_replays_total" in call(metrics[1], "GET", "/metrics")[1]
+    print(f"e2e {approach}: ok")
+
+    with stack(approach, tmp, instances=1, RATE_LIMIT_RPS="1", RATE_LIMIT_BURST="3") as (adapters, _, call):
+        codes = [call(adapters[0], "GET", f"/v1/projects/e2e-{approach}/issues", headers=auth)[0] for _ in range(6)]
+        assert codes[:3] == [200] * 3 and 429 in codes, codes
+    print(f"e2e {approach} rate limit: ok")
 
 
-binary = TMP / "adapter"
-subprocess.run(["go", "build", "-o", str(binary), "."], cwd=ROOT / "adapter", check=True)
 for name in ("relational", "eventlog"):
-    run(name, binary)
+    run(name)
