@@ -89,6 +89,9 @@ create a temporary database and remove it afterwards.
 This runs the contract tests against both storage approaches, the adapter tests with the race detector,
 and an end-to-end run with two instances of each tier over TLS.
 
+The script fails if unit and contract test coverage drops below 86% for either language (Python
+includes branches). End-to-end runs are not counted.
+
 ## Load testing
 ```sh
 ./scripts/loadtest.sh --duration 20 --concurrency 32
@@ -124,6 +127,7 @@ To test a deployment: `python scripts/loadtest.py --url https://host --token TOK
     scripts/             tests, load test, dev certificate and token
     deploy/              Prometheus configuration
     docker-compose.yml   local stack
+    LICENSE              MIT
 
 ## Security
 - The service trusts the adapter's identity header. Never expose the service port.
@@ -159,7 +163,7 @@ To test a deployment: `python scripts/loadtest.py --url https://host --token TOK
 3. Run `./scripts/test.sh` and `gofmt -l adapter` before opening a pull request.
 
 ## License
-No license has been chosen yet, so default copyright applies and others may not reuse this code.
+Released under the [MIT License](LICENSE).
 
 ## Project brief
 The original task this project implements.
